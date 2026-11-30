@@ -24,7 +24,6 @@ TEAM_CN = {
     "OKC": "雷霆", "UTA": "爵士", "WAS": "奇才", "TOR": "猛龙", "MEM": "灰熊", "CHA": "黄蜂"
 }
 
-# The Odds API 的英文全称映射
 ABBR_TO_FULL = {
     "ATL": "Atlanta Hawks", "BOS": "Boston Celtics", "NOP": "New Orleans Pelicans", "CHI": "Chicago Bulls",
     "CLE": "Cleveland Cavaliers", "DAL": "Dallas Mavericks", "DEN": "Denver Nuggets", "DET": "Detroit Pistons",
@@ -63,35 +62,36 @@ def get_team_stat(team_abbr):
     except Exception:
         return None
 
-def get_api_odds_for_fixture(h_abbr, a_abbr):
-    """从 The Odds API 获取指定场次的真实赔率与大小分盘口"""
-    if not ODDS_API_KEY: return None
-    
-    h_full = ABBR_TO_FULL.get(h_abbr.upper(), h_abbr)
-    a_full = ABBR_TO_FULL.get(a_abbr.upper(), a_abbr)
-
+# 👇 核心优化：一次性获取全联盟赔率缓存
+def fetch_all_nba_odds():
+    if not ODDS_API_KEY: return {}
+    print("正在批量拉取全联盟 NBA 赔率...")
     params = {"apiKey": ODDS_API_KEY, "regions": "us", "markets": "h2h,totals", "oddsFormat": "decimal"}
+    cache = {}
     try:
-        r = requests.get(f"https://api.the-odds-api.com/v4/sports/basketball_nba/odds/", params=params, timeout=10)
-        if r.status_code != 200: return None
+        r = requests.get(f"https://api.the-odds-api.com/v4/sports/basketball_nba/odds/", params=params, timeout=15)
+        if r.status_code != 200: return {}
         matches = r.json()
         for m in matches:
-            if (h_full.lower() in m["home_team"].lower() or m["home_team"].lower() in h_full.lower()) and \
-               (a_full.lower() in m["away_team"].lower() or m["away_team"].lower() in a_full.lower()):
-                
-                res = {"h2h": {}, "totals": {}}
-                for b in m.get("bookmakers", []):
-                    if b["key"] in ["pinnacle", "draftkings", "fanduel"]:
-                        for market in b.get("markets", []):
-                            if market["key"] == "h2h":
-                                for out in market["outcomes"]:
-                                    if out["name"] == m["home_team"]: res["h2h"]["h"] = out["price"]
-                                    elif out["name"] == m["away_team"]: res["h2h"]["a"] = out["price"]
-                            elif market["key"] == "totals":
-                                res["totals"]["line"] = market["outcomes"][0].get("point")
-                        if res["h2h"]: return res
-    except Exception: pass
-    return None
+            h_full = m["home_team"]
+            a_full = m["away_team"]
+            res = {"h2h": {}, "totals": {}}
+            for b in m.get("bookmakers", []):
+                if b["key"] in ["pinnacle", "draftkings", "fanduel", "bet365"]:
+                    for market in b.get("markets", []):
+                        if market["key"] == "h2h":
+                            for out in market["outcomes"]:
+                                if out["name"] == h_full: res["h2h"]["h"] = out["price"]
+                                elif out["name"] == a_full: res["h2h"]["a"] = out["price"]
+                        elif market["key"] == "totals":
+                            res["totals"]["line"] = market["outcomes"][0].get("point")
+                    if res["h2h"]: break
+            if res["h2h"]: 
+                cache[f"{h_full}||{a_full}"] = res
+    except Exception as e:
+        print(f"拉取 NBA 赔率异常: {e}")
+    print(f"成功缓存 {len(cache)} 场比赛赔率。")
+    return cache
 
 def get_actual_results(date_str):
     fmt_date = date_str.replace("-", "")
@@ -151,14 +151,13 @@ def get_performance_report():
                     details.append({"match": f"{TEAM_CN.get(h, h)} vs {TEAM_CN.get(a, a)}", "act": f"{act_h}-{act_a}", "win": win_ok, "ou": ou_ok})
         except Exception: pass
 
-        md = "📊 NBA 历史战绩统计\n"
+    md = "📊 NBA 历史战绩统计\n\n"
     if total > 0:
         md += f"已结算 {total} 场 | 🎯 胜负: {win_hits/total:.1%} | 📈 大小: {ou_hits/total:.1%}\n\n"
         for d in details[-3:]:
-            md += f"🔸 {d['match']} (实际 {d['act']})\n"
-            md += f"   └ 胜负{'✅' if d['win'] else '❌'} | 大小{'✅' if d['ou'] else '❌'}\n"
+            md += f"🔸 {d['match']} (实际 {d['act']}) | 胜负{'✅' if d['win'] else '❌'} | 大小{'✅' if d['ou'] else '❌'}\n\n"
     else:
-        md += "暂无已结算的比赛。\n"
+        md += "暂无已结算的比赛。\n\n"
     return md
 
 def main():
@@ -167,6 +166,9 @@ def main():
     except:
         print("找不到 nba_fixtures.csv")
         return
+
+    # 👇 先一次性拉取所有赔率，极省额度！
+    nba_odds_cache = fetch_all_nba_odds()
 
     md = f"🏀 NBA 量化预测 ({datetime.now().strftime('%m-%d')})\n\n"
     results_to_save = []
@@ -179,9 +181,19 @@ def main():
         away = get_team_stat(a_abbr)
         if not home or not away: continue
 
-        # 获取真实 API 赔率
-        api_data = get_api_odds_for_fixture(h_abbr, a_abbr)
-        if api_data and "h" in api_data["h2h"]:
+        # 将缩写转为全称，去缓存里模糊匹配
+        h_full = ABBR_TO_FULL.get(h_abbr, h_abbr)
+        a_full = ABBR_TO_FULL.get(a_abbr, a_abbr)
+        
+        api_data = None
+        for ck, odds in nba_odds_cache.items():
+            c_h, c_a = ck.split("||")
+            if (h_full.lower() in c_h.lower() or c_h.lower() in h_full.lower()) and \
+               (a_full.lower() in c_a.lower() or c_a.lower() in a_full.lower()):
+                api_data = odds
+                break
+
+        if api_data and "h" in api_data.get("h2h", {}):
             oh = api_data["h2h"]["h"]
             oa = api_data["h2h"]["a"]
             total_line = api_data.get("totals", {}).get("line", 225.5)
@@ -207,9 +219,9 @@ def main():
 
         win_team = home['name'] if spread > 0 else away['name']
 
-        md += f"【{home['name']}(主) vs {away['name']}(客)】\n"
-        md += f"📊 预期比分：{home_expected:.1f} - {away_expected:.1f} | 理论让分：{win_team} -{abs(spread):.1f}\n"
-        md += f"📈 理论总分：{total:.1f} 分 (盘口: {total_line})\n"
+        md += f"【{home['name']}(主) vs {away['name']}(客)】\n\n"
+        md += f"📊 预期比分：{home_expected:.1f} - {away_expected:.1f} | 理论让分：{win_team} -{abs(spread):.1f}\n\n"
+        md += f"📈 理论总分：{total:.1f} 分 (盘口: {total_line})\n\n"
 
         # 如果有 API 赔率，计算 EV 和 凯利
         if oh and oa:
@@ -218,14 +230,21 @@ def main():
             kelly_h = max(0, ((home_win_prob * oh - 1) / (oh - 1)) * 0.5) if oh > 1 else 0
             kelly_a = max(0, ((away_win_prob * oa - 1) / (oa - 1)) * 0.5) if oa > 1 else 0
 
-            if ev_h > 0.05: md += f"🔥 **主胜EV +{ev_h:.1%} (凯利 {kelly_h:.1%})**\n"
-            if ev_a > 0.05: md += f"🔥 **客胜EV +{ev_a:.1%} (凯利 {kelly_a:.1%})**\n"
+            if ev_h > 0.20: 
+                md += f"⚠️ **主胜异常高EV(诱盘陷阱,放弃)**\n\n"
+            elif ev_h > 0.05: 
+                md += f"🔥🔥 **主胜EV +{ev_h:.1%} (凯利 {kelly_h:.1%})** 🔥🔥\n\n"
+                
+            if ev_a > 0.20: 
+                md += f"⚠️ **客胜异常高EV(诱盘陷阱,放弃)**\n\n"
+            elif ev_a > 0.05: 
+                md += f"🔥🔥 **客胜EV +{ev_a:.1%} (凯利 {kelly_a:.1%})** 🔥🔥\n\n"
             
-            md += f"🎯 胜负概率：主胜 {home_win_prob:.1%} | 客胜 {away_win_prob:.1%}\n"
+            md += f"🎯 胜负概率：主胜 {home_win_prob:.1%} | 客胜 {away_win_prob:.1%}\n\n"
         else:
-            md += f"💡 纯数据：主胜 {home_win_prob:.1%} | 客胜 {away_win_prob:.1%}\n"
+            md += f"💡 纯数据：主胜 {home_win_prob:.1%} | 客胜 {away_win_prob:.1%}\n\n"
             
-        md += f"🔮 分差区间：{win_team}赢 1-5分({prob_1_5:.1%}) | 6-10分({prob_6_10:.1%}) | 11-15分({prob_11_15:.1%})\n"
+        md += f"🔮 分差区间：{win_team}赢 1-5分({prob_1_5:.1%}) | 6-10分({prob_6_10:.1%}) | 11-15分({prob_11_15:.1%})\n\n"
         md += f"🥅 大小概率：大 {over_prob:.1%} | 小 {1-over_prob:.1%}\n\n"
 
         results_to_save.append({"home": h_abbr, "away": a_abbr, "pred_h": home_expected, "pred_a": away_expected})
@@ -233,7 +252,7 @@ def main():
     if results_to_save:
         pd.DataFrame(results_to_save).to_csv(f"nba_predictions_{datetime.now().strftime('%Y-%m-%d')}.csv", index=False, encoding="utf-8-sig")
 
-    md += "-------------------\n"
+    md += "-------------------\n\n"
     md += get_performance_report()
     push_to_wechat(md)
 

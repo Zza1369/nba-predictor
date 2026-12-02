@@ -223,19 +223,19 @@ def main():
         md += f"📊 预期比分：{home_expected:.1f} - {away_expected:.1f} | 理论让分：{win_team} -{abs(spread):.1f}\n\n"
         md += f"📈 理论总分：{total:.1f} 分 (盘口: {total_line})\n\n"
 
-        # 如果有 API 赔率，计算 EV 和 凯利
+        # 👇 核心修改：阈值从 0.20 提高到 0.35
         if oh and oa:
             ev_h = (home_win_prob * oh) - 1
             ev_a = (away_win_prob * oa) - 1
             kelly_h = max(0, ((home_win_prob * oh - 1) / (oh - 1)) * 0.5) if oh > 1 else 0
             kelly_a = max(0, ((away_win_prob * oa - 1) / (oa - 1)) * 0.5) if oa > 1 else 0
 
-            if ev_h > 0.20: 
+            if ev_h > 0.35: 
                 md += f"⚠️ **主胜异常高EV(诱盘陷阱,放弃)**\n\n"
             elif ev_h > 0.05: 
                 md += f"🔥🔥 **主胜EV +{ev_h:.1%} (凯利 {kelly_h:.1%})** 🔥🔥\n\n"
                 
-            if ev_a > 0.20: 
+            if ev_a > 0.35: 
                 md += f"⚠️ **客胜异常高EV(诱盘陷阱,放弃)**\n\n"
             elif ev_a > 0.05: 
                 md += f"🔥🔥 **客胜EV +{ev_a:.1%} (凯利 {kelly_a:.1%})** 🔥🔥\n\n"

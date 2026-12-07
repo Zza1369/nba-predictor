@@ -12,6 +12,13 @@ from nba_api.stats.endpoints import leaguedashteamstats
 FIXTURES_CSV = "nba_fixtures.csv"
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY")
 
+TEAM_IDS = {
+    "ATL": 1, "BOS": 2, "NOP": 3, "CHI": 4, "CLE": 5, "DAL": 6, "DEN": 7, "DET": 8, 
+    "GSW": 9, "HOU": 10, "IND": 11, "LAC": 12, "LAL": 13, "MIA": 14, "MIL": 15, "MIN": 16, 
+    "BKN": 17, "NYK": 18, "ORL": 19, "PHI": 20, "PHX": 21, "POR": 22, "SAC": 23, "SAS": 24, 
+    "OKC": 25, "UTA": 26, "WAS": 27, "TOR": 28, "MEM": 29, "CHA": 30
+}
+
 TEAM_CN = {
     "ATL": "老鹰", "BOS": "凯尔特人", "NOP": "鹈鹕", "CHI": "公牛", "CLE": "骑士", "DAL": "独行侠", 
     "DEN": "掘金", "DET": "活塞", "GSW": "勇士", "HOU": "火箭", "IND": "步行者", "LAC": "快船", 
@@ -31,11 +38,6 @@ ABBR_TO_FULL = {
     "MEM": "Memphis Grizzlies", "CHA": "Charlotte Hornets"
 }
 
-# NBA全称缩写转换（用于匹配NBA官方数据）
-NBA_ABBR_MAP = {
-    "GSW": "GS", "NOP": "NO", "NYK": "NY", "SAS": "SA", "UTA": "UTAH", "WAS": "WSH", "PHX": "PHO"
-}
-
 STD_DEV_SPREAD = 12.5
 STD_DEV_TOTAL = 18.0
 
@@ -47,38 +49,58 @@ def push_to_wechat(md_text):
     except Exception as e:
         print(f"微信异常: {e}")
 
-# 👇 核心升级1：批量拉取全联盟百回合数据
+# 👇 保险机制 1：带重试的高阶数据抓取
 def get_league_advanced_stats():
     print("正在从 NBA 官方拉取全联盟百回合高阶数据...")
     stats_dict = {}
-    league_avg_ortg = 114.5 # 联盟默认基准
-    try:
-        # 拉取本赛季高阶数据
-        stats = leaguedashteamstats.LeagueDashTeamStats(
-            season='2025-26', 
-            measure_type_detailed_defense='Advanced',
-            timeout=30
-        )
-        df = stats.get_data_frames()[0]
-        
-        # 计算联盟平均进攻效率（用于归一化）
-        league_avg_ortg = df['OFF_RATING'].mean()
-        
-        for _, row in df.iterrows():
-            team_name = row['TEAM_NAME']
-            # 反查缩写
-            abbr = next((k for k, v in ABBR_TO_FULL.items() if v == team_name), None)
-            if not abbr: continue
+    league_avg_ortg = 114.5
+    
+    for attempt in range(3):
+        try:
+            stats = leaguedashteamstats.LeagueDashTeamStats(
+                season='2025-26', 
+                measure_type_detailed_defense='Advanced',
+                timeout=15 # 超时设短一点，方便快速重试
+            )
+            df = stats.get_data_frames()[0]
+            league_avg_ortg = df['OFF_RATING'].mean()
             
-            stats_dict[abbr] = {
-                "name": TEAM_CN.get(abbr, abbr),
-                "ortg": float(row['OFF_RATING']), # 百回合得分
-                "drtg": float(row['DEF_RATING']), # 百回合失分
-                "pace": float(row['PACE'])        # 百回合节奏
-            }
-    except Exception as e:
-        print(f"拉取 NBA 高阶数据失败: {e}")
-    return stats_dict, league_avg_ortg
+            for _, row in df.iterrows():
+                team_name = row['TEAM_NAME']
+                abbr = next((k for k, v in ABBR_TO_FULL.items() if v == team_name), None)
+                if not abbr: continue
+                
+                stats_dict[abbr] = {
+                    "name": TEAM_CN.get(abbr, abbr),
+                    "ortg": float(row['OFF_RATING']),
+                    "drtg": float(row['DEF_RATING']),
+                    "pace": float(row['PACE'])
+                }
+            print(f"成功获取高阶数据（尝试次数: {attempt+1}）")
+            return stats_dict, league_avg_ortg
+        except Exception as e:
+            print(f"第 {attempt+1} 次拉取高阶数据失败: {e}")
+            time.sleep(2) # 歇2秒再试
+            
+    print("❌ 3次尝试均失败，将自动降级使用基础数据。")
+    return {}, 114.5
+
+# 👇 保险机制 2：降级方案的基础数据抓取 (备用)
+def get_espn_team_stat(team_abbr):
+    team_id = TEAM_IDS.get(team_abbr.upper())
+    if not team_id: return None
+    url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}"
+    try:
+        r = requests.get(url, timeout=10)
+        data = r.json()
+        stats = data.get("team", {}).get("record", {}).get("items", [])[0].get("stats", [])
+        ppg, opp_ppg = 110.0, 110.0
+        for stat in stats:
+            if stat.get("name") == "avgPoints": ppg = float(stat.get("value"))
+            elif stat.get("name") == "avgPointsAgainst": opp_ppg = float(stat.get("value"))
+        return {"name": TEAM_CN.get(team_abbr.upper(), team_abbr), "ppg": ppg, "opp_ppg": opp_ppg}
+    except Exception:
+        return None
 
 def fetch_all_nba_odds():
     if not ODDS_API_KEY: return {}
@@ -211,25 +233,26 @@ def main():
         print("找不到 nba_fixtures.csv")
         return
 
-    # 👇 一次性获取高阶数据与赔率缓存
+    # 1. 先尝试获取高阶数据
     league_stats, league_avg_ortg = get_league_advanced_stats()
+    
+    # 判断是否降级
+    is_fallback = len(league_stats) == 0
+    if is_fallback:
+        print("⚠️ 启用备用数据源（ESPN场均得分）...")
+        
     nba_odds_cache = fetch_all_nba_odds()
 
-    if not league_stats:
-        print("❌ 高阶数据获取失败，程序退出。")
-        return
-
     md = f"🏀 NBA 量化预测 ({datetime.now().strftime('%m-%d')})\n\n"
+    if is_fallback:
+        md += "⚠️ **【注意】NBA官方接口超时，本次已自动降级为场均基础算法**\n\n"
+
     results_to_save = []
 
     for _, row in fixtures.iterrows():
         h_abbr = str(row['home']).strip().upper()
         a_abbr = str(row['away']).strip().upper()
         
-        h_stat = league_stats.get(h_abbr)
-        a_stat = league_stats.get(a_abbr)
-        if not h_stat or not a_stat: continue
-
         h_full = ABBR_TO_FULL.get(h_abbr, h_abbr)
         a_full = ABBR_TO_FULL.get(a_abbr, a_abbr)
         
@@ -237,7 +260,7 @@ def main():
         for ck, odds in nba_odds_cache.items():
             c_h, c_a = ck.split("||")
             if (h_full.lower() in c_h.lower() or c_h.lower() in h_full.lower()) and \
-               (a_full.lower() in c_a.lower() or a_full.lower() in a_full.lower()):
+               (a_full.lower() in c_a.lower() or c_a.lower() in a_full.lower()):
                 api_data = odds
                 break
 
@@ -248,13 +271,25 @@ def main():
         else:
             oh, oa, total_line = None, None, 225.5
 
-        # 👇 核心升级2：用百回合（Pace/ORtg/DRtg）计算预期得分
-        game_pace = (h_stat['pace'] + a_stat['pace']) / 2.0
-        
-        # 主队预期得分 = [主队进攻效率 * 客队防守效率 / 联盟平均] * (比赛节奏 / 100) + 主场优势
-        h_expected = (h_stat['ortg'] * a_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) + 2.5
-        # 客队预期得分 = [客队进攻效率 * 主队防守效率 / 联盟平均] * (比赛节奏 / 100) - 主场优势
-        a_expected = (a_stat['ortg'] * h_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) - 2.5
+        # 👇 根据是否有高阶数据，走不同计算逻辑
+        if not is_fallback:
+            h_stat = league_stats.get(h_abbr)
+            a_stat = league_stats.get(a_abbr)
+            if not h_stat or not a_stat: continue
+
+            game_pace = (h_stat['pace'] + a_stat['pace']) / 2.0
+            h_expected = (h_stat['ortg'] * a_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) + 2.5
+            a_expected = (a_stat['ortg'] * h_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) - 2.5
+            h_name, a_name = h_stat['name'], a_stat['name']
+        else:
+            # 降级逻辑：使用旧版的场均得分公式
+            h_stat = get_espn_team_stat(h_abbr)
+            a_stat = get_espn_team_stat(a_abbr)
+            if not h_stat or not a_stat: continue
+            
+            h_expected = (h_stat['ppg'] + a_stat['opp_ppg']) / 2 + 2.5
+            a_expected = (a_stat['ppg'] + h_stat['opp_ppg']) / 2 - 2.5
+            h_name, a_name = h_stat['name'], a_stat['name']
 
         spread = h_expected - a_expected
         total = h_expected + a_expected
@@ -268,9 +303,9 @@ def main():
         prob_6_10 = norm.cdf(10, loc=abs_spread, scale=STD_DEV_SPREAD) - norm.cdf(5, loc=abs_spread, scale=STD_DEV_SPREAD)
         prob_11_15 = norm.cdf(15, loc=abs_spread, scale=STD_DEV_SPREAD) - norm.cdf(10, loc=abs_spread, scale=STD_DEV_SPREAD)
 
-        win_team = h_stat['name'] if spread > 0 else a_stat['name']
+        win_team = h_name if spread > 0 else a_name
 
-        md += f"【{h_stat['name']}(主) vs {a_stat['name']}(客)】\n\n"
+        md += f"【{h_name}(主) vs {a_name}(客)】\n\n"
         md += f"📊 预期比分：{h_expected:.1f} - {a_expected:.1f} | 理论让分：{win_team} -{abs(spread):.1f}\n\n"
         md += f"📈 理论总分：{total:.1f} 分 (盘口: {total_line})\n\n"
 

@@ -2,18 +2,15 @@ import os
 import requests
 import pandas as pd
 import glob
+import time
 from datetime import datetime, timedelta
 from scipy.stats import norm
 
+# 引入官方库
+from nba_api.stats.endpoints import leaguedashteamstats
+
 FIXTURES_CSV = "nba_fixtures.csv"
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY")
-
-TEAM_IDS = {
-    "ATL": 1, "BOS": 2, "NOP": 3, "CHI": 4, "CLE": 5, "DAL": 6, "DEN": 7, "DET": 8, 
-    "GSW": 9, "HOU": 10, "IND": 11, "LAC": 12, "LAL": 13, "MIA": 14, "MIL": 15, "MIN": 16, 
-    "BKN": 17, "NYK": 18, "ORL": 19, "PHI": 20, "PHX": 21, "POR": 22, "SAC": 23, "SAS": 24, 
-    "OKC": 25, "UTA": 26, "WAS": 27, "TOR": 28, "MEM": 29, "CHA": 30
-}
 
 TEAM_CN = {
     "ATL": "老鹰", "BOS": "凯尔特人", "NOP": "鹈鹕", "CHI": "公牛", "CLE": "骑士", "DAL": "独行侠", 
@@ -34,6 +31,11 @@ ABBR_TO_FULL = {
     "MEM": "Memphis Grizzlies", "CHA": "Charlotte Hornets"
 }
 
+# NBA全称缩写转换（用于匹配NBA官方数据）
+NBA_ABBR_MAP = {
+    "GSW": "GS", "NOP": "NO", "NYK": "NY", "SAS": "SA", "UTA": "UTAH", "WAS": "WSH", "PHX": "PHO"
+}
+
 STD_DEV_SPREAD = 12.5
 STD_DEV_TOTAL = 18.0
 
@@ -45,21 +47,38 @@ def push_to_wechat(md_text):
     except Exception as e:
         print(f"微信异常: {e}")
 
-def get_team_stat(team_abbr):
-    team_id = TEAM_IDS.get(team_abbr.upper())
-    if not team_id: return None
-    url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}"
+# 👇 核心升级1：批量拉取全联盟百回合数据
+def get_league_advanced_stats():
+    print("正在从 NBA 官方拉取全联盟百回合高阶数据...")
+    stats_dict = {}
+    league_avg_ortg = 114.5 # 联盟默认基准
     try:
-        r = requests.get(url, timeout=10)
-        data = r.json()
-        stats = data.get("team", {}).get("record", {}).get("items", [])[0].get("stats", [])
-        ppg, opp_ppg = 110.0, 110.0
-        for stat in stats:
-            if stat.get("name") == "avgPoints": ppg = float(stat.get("value"))
-            elif stat.get("name") == "avgPointsAgainst": opp_ppg = float(stat.get("value"))
-        return {"name": TEAM_CN.get(team_abbr.upper(), team_abbr), "ppg": ppg, "opp_ppg": opp_ppg}
-    except Exception:
-        return None
+        # 拉取本赛季高阶数据
+        stats = leaguedashteamstats.LeagueDashTeamStats(
+            season='2025-26', 
+            measure_type_detailed_defense='Advanced',
+            timeout=30
+        )
+        df = stats.get_data_frames()[0]
+        
+        # 计算联盟平均进攻效率（用于归一化）
+        league_avg_ortg = df['OFF_RATING'].mean()
+        
+        for _, row in df.iterrows():
+            team_name = row['TEAM_NAME']
+            # 反查缩写
+            abbr = next((k for k, v in ABBR_TO_FULL.items() if v == team_name), None)
+            if not abbr: continue
+            
+            stats_dict[abbr] = {
+                "name": TEAM_CN.get(abbr, abbr),
+                "ortg": float(row['OFF_RATING']), # 百回合得分
+                "drtg": float(row['DEF_RATING']), # 百回合失分
+                "pace": float(row['PACE'])        # 百回合节奏
+            }
+    except Exception as e:
+        print(f"拉取 NBA 高阶数据失败: {e}")
+    return stats_dict, league_avg_ortg
 
 def fetch_all_nba_odds():
     if not ODDS_API_KEY: return {}
@@ -88,7 +107,6 @@ def fetch_all_nba_odds():
                 cache[f"{h_full}||{a_full}"] = res
     except Exception as e:
         print(f"拉取 NBA 赔率异常: {e}")
-    print(f"成功缓存 {len(cache)} 场比赛赔率。")
     return cache
 
 def get_actual_results(date_str):
@@ -117,7 +135,7 @@ def get_performance_report():
     if not pred_files: return "📊 历史战绩：暂无记录\n"
 
     total, win_hits, ou_hits = 0, 0, 0
-    history_wl, history_ou = [], [] # 用于记录轨迹
+    history_wl, history_ou = [], []
     details = []
     seen_matches = set()
 
@@ -139,12 +157,10 @@ def get_performance_report():
                     act_h, act_a = actuals[key]
                     pred_h, pred_a = row["pred_h"], row["pred_a"]
                     
-                    # 胜负对错
                     pred_win = "H" if pred_h > pred_a else "A"
                     act_win = "H" if act_h > act_a else "A"
                     win_ok = (pred_win == act_win)
                     
-                    # 大小分对错 (读取CSV中记录的基准线)
                     total_line = row.get("total_line", 225.5)
                     pred_over = (pred_h + pred_a) > total_line
                     act_over = (act_h + act_a) > total_line
@@ -169,18 +185,14 @@ def get_performance_report():
         wl_rate = win_hits/total
         ou_rate = ou_hits/total
         
-        # 计算趋势 (最近10场 vs 总胜率)
         wl_trend, ou_trend = "样本不足", "样本不足"
         if len(history_wl) >= 10:
             recent_wl = sum(history_wl[-10:]) / 10
             recent_ou = sum(history_ou[-10:]) / 10
-            
-            # 胜负趋势
             if recent_wl < wl_rate - 0.15: wl_trend = "↓连降"
             elif recent_wl > wl_rate + 0.15: wl_trend = "↑回升"
             else: wl_trend = "→持平"
                 
-            # 大小分趋势
             if recent_ou < ou_rate - 0.15: ou_trend = "↓连降"
             elif recent_ou > ou_rate + 0.15: ou_trend = "↑回升"
             else: ou_trend = "→持平"
@@ -199,7 +211,13 @@ def main():
         print("找不到 nba_fixtures.csv")
         return
 
+    # 👇 一次性获取高阶数据与赔率缓存
+    league_stats, league_avg_ortg = get_league_advanced_stats()
     nba_odds_cache = fetch_all_nba_odds()
+
+    if not league_stats:
+        print("❌ 高阶数据获取失败，程序退出。")
+        return
 
     md = f"🏀 NBA 量化预测 ({datetime.now().strftime('%m-%d')})\n\n"
     results_to_save = []
@@ -208,9 +226,9 @@ def main():
         h_abbr = str(row['home']).strip().upper()
         a_abbr = str(row['away']).strip().upper()
         
-        home = get_team_stat(h_abbr)
-        away = get_team_stat(a_abbr)
-        if not home or not away: continue
+        h_stat = league_stats.get(h_abbr)
+        a_stat = league_stats.get(a_abbr)
+        if not h_stat or not a_stat: continue
 
         h_full = ABBR_TO_FULL.get(h_abbr, h_abbr)
         a_full = ABBR_TO_FULL.get(a_abbr, a_abbr)
@@ -219,11 +237,10 @@ def main():
         for ck, odds in nba_odds_cache.items():
             c_h, c_a = ck.split("||")
             if (h_full.lower() in c_h.lower() or c_h.lower() in h_full.lower()) and \
-               (a_full.lower() in c_a.lower() or c_a.lower() in a_full.lower()):
+               (a_full.lower() in c_a.lower() or a_full.lower() in a_full.lower()):
                 api_data = odds
                 break
 
-        # 动态获取大小分盘口
         if api_data and "h" in api_data.get("h2h", {}):
             oh = api_data["h2h"]["h"]
             oa = api_data["h2h"]["a"]
@@ -231,16 +248,19 @@ def main():
         else:
             oh, oa, total_line = None, None, 225.5
 
-        home_expected = (home['ppg'] + away['opp_ppg']) / 2 + 2.5
-        away_expected = (away['ppg'] + home['opp_ppg']) / 2 - 2.5
+        # 👇 核心升级2：用百回合（Pace/ORtg/DRtg）计算预期得分
+        game_pace = (h_stat['pace'] + a_stat['pace']) / 2.0
+        
+        # 主队预期得分 = [主队进攻效率 * 客队防守效率 / 联盟平均] * (比赛节奏 / 100) + 主场优势
+        h_expected = (h_stat['ortg'] * a_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) + 2.5
+        # 客队预期得分 = [客队进攻效率 * 主队防守效率 / 联盟平均] * (比赛节奏 / 100) - 主场优势
+        a_expected = (a_stat['ortg'] * h_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) - 2.5
 
-        spread = home_expected - away_expected
-        total = home_expected + away_expected
+        spread = h_expected - a_expected
+        total = h_expected + a_expected
 
         home_win_prob = 1 - norm.cdf(0, loc=spread, scale=STD_DEV_SPREAD)
         away_win_prob = 1 - home_win_prob
-        
-        # 使用动态盘口计算大小分概率
         over_prob = 1 - norm.cdf(total_line, loc=total, scale=STD_DEV_TOTAL)
         
         abs_spread = abs(spread)
@@ -248,10 +268,10 @@ def main():
         prob_6_10 = norm.cdf(10, loc=abs_spread, scale=STD_DEV_SPREAD) - norm.cdf(5, loc=abs_spread, scale=STD_DEV_SPREAD)
         prob_11_15 = norm.cdf(15, loc=abs_spread, scale=STD_DEV_SPREAD) - norm.cdf(10, loc=abs_spread, scale=STD_DEV_SPREAD)
 
-        win_team = home['name'] if spread > 0 else away['name']
+        win_team = h_stat['name'] if spread > 0 else a_stat['name']
 
-        md += f"【{home['name']}(主) vs {away['name']}(客)】\n\n"
-        md += f"📊 预期比分：{home_expected:.1f} - {away_expected:.1f} | 理论让分：{win_team} -{abs(spread):.1f}\n\n"
+        md += f"【{h_stat['name']}(主) vs {a_stat['name']}(客)】\n\n"
+        md += f"📊 预期比分：{h_expected:.1f} - {a_expected:.1f} | 理论让分：{win_team} -{abs(spread):.1f}\n\n"
         md += f"📈 理论总分：{total:.1f} 分 (盘口: {total_line})\n\n"
 
         if oh and oa:
@@ -277,10 +297,9 @@ def main():
         md += f"🔮 分差区间：{win_team}赢 1-5分({prob_1_5:.1%}) | 6-10分({prob_6_10:.1%}) | 11-15分({prob_11_15:.1%})\n\n"
         md += f"🥅 大小概率：大 {over_prob:.1%} | 小 {1-over_prob:.1%}\n\n"
 
-        # 将 total_line 存入 CSV，供未来复盘使用
         results_to_save.append({
             "home": h_abbr, "away": a_abbr, 
-            "pred_h": home_expected, "pred_a": away_expected,
+            "pred_h": h_expected, "pred_a": a_expected,
             "total_line": total_line
         })
 

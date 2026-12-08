@@ -3,11 +3,18 @@ import requests
 import pandas as pd
 import glob
 import time
+import asyncio
 from datetime import datetime, timedelta
 from scipy.stats import norm
 
-# 引入官方库
-from nba_api.stats.endpoints import leaguedashteamstats
+# 引入 fastbreak
+try:
+    from fastbreak.clients import NBAClient
+    from fastbreak.endpoints import LeagueDashTeamStats
+    HAS_FASTBREAK = True
+except ImportError:
+    HAS_FASTBREAK = False
+    print("⚠️ 未安装 fastbreak，将默认使用 ESPN 数据。")
 
 FIXTURES_CSV = "nba_fixtures.csv"
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY")
@@ -49,43 +56,44 @@ def push_to_wechat(md_text):
     except Exception as e:
         print(f"微信异常: {e}")
 
-# 👇 保险机制 1：带重试的高阶数据抓取
-def get_league_advanced_stats():
-    print("正在从 NBA 官方拉取全联盟百回合高阶数据...")
+# ================= 方案 A：fastbreak 高阶数据 =================
+async def _fetch_fastbreak_data():
+    async with NBAClient() as client:
+        # 获取百回合高阶数据
+        stats = await client.get(LeagueDashTeamStats(season="2025-26", measure_type_detailed_defense="Advanced"))
+        return stats.to_pandas()
+
+def get_fastbreak_stats():
+    if not HAS_FASTBREAK:
+        return {}, 114.5
+        
+    print("正在尝试通过 fastbreak 拉取全联盟高阶数据...")
     stats_dict = {}
     league_avg_ortg = 114.5
     
-    for attempt in range(3):
-        try:
-            stats = leaguedashteamstats.LeagueDashTeamStats(
-                season='2025-26', 
-                measure_type_detailed_defense='Advanced',
-                timeout=15 # 超时设短一点，方便快速重试
-            )
-            df = stats.get_data_frames()[0]
-            league_avg_ortg = df['OFF_RATING'].mean()
+    try:
+        # 强制设置 10 秒超时，防止云端卡死
+        df = asyncio.run(asyncio.wait_for(_fetch_fastbreak_data(), timeout=10.0))
+        
+        league_avg_ortg = df['OFF_RATING'].mean()
+        for _, row in df.iterrows():
+            team_name = row['TEAM_NAME']
+            abbr = next((k for k, v in ABBR_TO_FULL.items() if v == team_name), None)
+            if not abbr: continue
             
-            for _, row in df.iterrows():
-                team_name = row['TEAM_NAME']
-                abbr = next((k for k, v in ABBR_TO_FULL.items() if v == team_name), None)
-                if not abbr: continue
-                
-                stats_dict[abbr] = {
-                    "name": TEAM_CN.get(abbr, abbr),
-                    "ortg": float(row['OFF_RATING']),
-                    "drtg": float(row['DEF_RATING']),
-                    "pace": float(row['PACE'])
-                }
-            print(f"成功获取高阶数据（尝试次数: {attempt+1}）")
-            return stats_dict, league_avg_ortg
-        except Exception as e:
-            print(f"第 {attempt+1} 次拉取高阶数据失败: {e}")
-            time.sleep(2) # 歇2秒再试
-            
-    print("❌ 3次尝试均失败，将自动降级使用基础数据。")
-    return {}, 114.5
+            stats_dict[abbr] = {
+                "name": TEAM_CN.get(abbr, abbr),
+                "ortg": float(row['OFF_RATING']),
+                "drtg": float(row['DEF_RATING']),
+                "pace": float(row['PACE'])
+            }
+        print("✅ fastbreak 高阶数据拉取成功！")
+        return stats_dict, league_avg_ortg
+    except Exception as e:
+        print(f"❌ fastbreak 拉取失败或超时: {e}")
+        return {}, 114.5
 
-# 👇 保险机制 2：降级方案的基础数据抓取 (备用)
+# ================= 方案 B：ESPN 基础数据兜底 =================
 def get_espn_team_stat(team_abbr):
     team_id = TEAM_IDS.get(team_abbr.upper())
     if not team_id: return None
@@ -102,6 +110,7 @@ def get_espn_team_stat(team_abbr):
     except Exception:
         return None
 
+# ================= 赔率与复盘逻辑 =================
 def fetch_all_nba_odds():
     if not ODDS_API_KEY: return {}
     print("正在批量拉取全联盟 NBA 赔率...")
@@ -233,19 +242,19 @@ def main():
         print("找不到 nba_fixtures.csv")
         return
 
-    # 1. 先尝试获取高阶数据
-    league_stats, league_avg_ortg = get_league_advanced_stats()
+    # 1. 尝试方案A
+    league_stats, league_avg_ortg = get_fastbreak_stats()
     
-    # 判断是否降级
+    # 判断是否降级到方案B
     is_fallback = len(league_stats) == 0
     if is_fallback:
-        print("⚠️ 启用备用数据源（ESPN场均得分）...")
+        print("⚠️ 已切换至备用方案：ESPN 场均基础数据")
         
     nba_odds_cache = fetch_all_nba_odds()
 
     md = f"🏀 NBA 量化预测 ({datetime.now().strftime('%m-%d')})\n\n"
     if is_fallback:
-        md += "⚠️ **【注意】NBA官方接口超时，本次已自动降级为场均基础算法**\n\n"
+        md += "⚠️ **【注意】高阶数据接口超时，本次已自动降级为场均基础算法**\n\n"
 
     results_to_save = []
 
@@ -271,7 +280,7 @@ def main():
         else:
             oh, oa, total_line = None, None, 225.5
 
-        # 👇 根据是否有高阶数据，走不同计算逻辑
+        # 计算逻辑判定
         if not is_fallback:
             h_stat = league_stats.get(h_abbr)
             a_stat = league_stats.get(a_abbr)
@@ -282,7 +291,6 @@ def main():
             a_expected = (a_stat['ortg'] * h_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) - 2.5
             h_name, a_name = h_stat['name'], a_stat['name']
         else:
-            # 降级逻辑：使用旧版的场均得分公式
             h_stat = get_espn_team_stat(h_abbr)
             a_stat = get_espn_team_stat(a_abbr)
             if not h_stat or not a_stat: continue

@@ -59,7 +59,6 @@ def push_to_wechat(md_text):
 # ================= 方案 A：fastbreak 高阶数据 =================
 async def _fetch_fastbreak_data():
     async with NBAClient() as client:
-        # 获取百回合高阶数据
         stats = await client.get(LeagueDashTeamStats(season="2025-26", measure_type_detailed_defense="Advanced"))
         return stats.to_pandas()
 
@@ -72,9 +71,7 @@ def get_fastbreak_stats():
     league_avg_ortg = 114.5
     
     try:
-        # 强制设置 10 秒超时，防止云端卡死
         df = asyncio.run(asyncio.wait_for(_fetch_fastbreak_data(), timeout=10.0))
-        
         league_avg_ortg = df['OFF_RATING'].mean()
         for _, row in df.iterrows():
             team_name = row['TEAM_NAME']
@@ -242,10 +239,7 @@ def main():
         print("找不到 nba_fixtures.csv")
         return
 
-    # 1. 尝试方案A
     league_stats, league_avg_ortg = get_fastbreak_stats()
-    
-    # 判断是否降级到方案B
     is_fallback = len(league_stats) == 0
     if is_fallback:
         print("⚠️ 已切换至备用方案：ESPN 场均基础数据")
@@ -277,10 +271,11 @@ def main():
             oh = api_data["h2h"]["h"]
             oa = api_data["h2h"]["a"]
             total_line = api_data.get("totals", {}).get("line", 225.5)
+            has_real_line = True
         else:
             oh, oa, total_line = None, None, 225.5
+            has_real_line = False
 
-        # 计算逻辑判定
         if not is_fallback:
             h_stat = league_stats.get(h_abbr)
             a_stat = league_stats.get(a_abbr)
@@ -338,7 +333,13 @@ def main():
             md += f"💡 纯数据：主胜 {home_win_prob:.1%} | 客胜 {away_win_prob:.1%}\n\n"
             
         md += f"🔮 分差区间：{win_team}赢 1-5分({prob_1_5:.1%}) | 6-10分({prob_6_10:.1%}) | 11-15分({prob_11_15:.1%})\n\n"
-        md += f"🥅 大小概率：大 {over_prob:.1%} | 小 {1-over_prob:.1%}\n\n"
+
+        # 👇 核心：防诱盘保护机制（差值 >= 8 分）
+        if has_real_line and abs(total - total_line) >= 8.0:
+            md += f"⚠️ **【防诱盘警告】总分严重背离！(理论 {total:.1f} vs 盘口 {total_line:.1f})**\n\n"
+            md += f"💡 大概率有主力轮休或庄家剧本，**建议放弃本场大小分！**\n\n"
+        else:
+            md += f"🥅 大小概率：大 {over_prob:.1%} | 小 {1-over_prob:.1%}\n\n"
 
         results_to_save.append({
             "home": h_abbr, "away": a_abbr, 

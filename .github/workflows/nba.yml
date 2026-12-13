@@ -23,6 +23,7 @@ jobs:
           TZ: Asia/Shanghai
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          DUNKAPI_API_KEY: ${{ secrets.DUNKAPI_API_KEY }} 
         run: python nba_predict.py
         
       - name: Commit and push results

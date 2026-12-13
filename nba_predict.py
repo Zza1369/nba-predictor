@@ -3,8 +3,6 @@ import requests
 import pandas as pd
 import glob
 import time
-import asyncio
-import json
 from datetime import datetime, timedelta
 from scipy.stats import norm
 
@@ -51,7 +49,6 @@ def push_to_wechat(md_text):
 
 # ================= 方案 A：DunkAPI 高阶数据 =================
 def get_dunkapi_stats():
-    """通过 DunkAPI 一次性拉取全联盟 30 队的高阶数据"""
     if not DUNKAPI_KEY:
         print("⚠️ 未配置 DUNKAPI_API_KEY")
         return {}, 114.5
@@ -61,26 +58,21 @@ def get_dunkapi_stats():
     league_avg_ortg = 114.5
     
     url = "https://mcp.dunkapi.com/v1/get_team_stats"
-    headers = {
-        "x-api-key": DUNKAPI_KEY,
-        "Content-Type": "application/json"
-    }
-    payload = {"season": 2026, "league": "nba"}  # 2025-26 赛季
+    headers = {"x-api-key": DUNKAPI_KEY, "Content-Type": "application/json"}
+    payload = {"season": 2026, "league": "nba"}
     
     try:
         r = requests.post(url, headers=headers, json=payload, timeout=30)
         if r.status_code != 200:
-            print(f"❌ DunkAPI 返回状态码 {r.status_code}: {r.text[:200]}")
+            print(f"❌ DunkAPI 返回状态码 {r.status_code}")
             return {}, 114.5
             
         data = r.json()
         teams_data = data.get("data", {}).get("teams", [])
-        
         if not teams_data:
             print("❌ DunkAPI 返回数据为空")
             return {}, 114.5
             
-        # 计算联盟平均进攻效率（用于归一化）
         ortgs = [t.get("off_rating", 0) for t in teams_data if t.get("off_rating")]
         if ortgs:
             league_avg_ortg = sum(ortgs) / len(ortgs)
@@ -88,7 +80,6 @@ def get_dunkapi_stats():
         for t in teams_data:
             abbr = t.get("abbrev", "").upper()
             if not abbr: continue
-            
             stats_dict[abbr] = {
                 "name": TEAM_CN.get(abbr, abbr),
                 "ortg": float(t.get("off_rating", 0)),
@@ -96,7 +87,7 @@ def get_dunkapi_stats():
                 "pace": float(t.get("pace", 100))
             }
             
-        print(f"✅ DunkAPI 高阶数据拉取成功！球队数: {len(stats_dict)} | 联盟平均ORtg: {league_avg_ortg:.1f}")
+        print(f"✅ DunkAPI 高阶数据拉取成功！球队数: {len(stats_dict)}")
         return stats_dict, league_avg_ortg
         
     except Exception as e:
@@ -289,18 +280,29 @@ def main():
         else:
             oh, oa, total_line = None, None, 225.5
 
-        # 👇 根据是否有高阶数据，走不同计算逻辑
+        # 👇 计算逻辑：严格区分高低阶数据，防止找不到 key 报错
         if not is_fallback:
             h_stat = league_stats.get(h_abbr)
             a_stat = league_stats.get(a_abbr)
-            if not h_stat or not a_stat: continue
-
-            game_pace = (h_stat['pace'] + a_stat['pace']) / 2.0
-            h_expected = (h_stat['ortg'] * a_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) + 2.5
-            a_expected = (a_stat['ortg'] * h_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) - 2.5
-            h_name, a_name = h_stat['name'], a_stat['name']
+            if not h_stat or not a_stat:
+                # DunkAPI 缺特定球队，尝试局部降级到 ESPN
+                print(f"⚠️ DunkAPI 缺失 {h_abbr} 或 {a_abbr}，尝试 ESPN 兜底...")
+                h_stat_espn = get_espn_team_stat(h_abbr)
+                a_stat_espn = get_espn_team_stat(a_abbr)
+                if not h_stat_espn or not a_stat_espn: 
+                    print(f"❌ 彻底找不到 {h_abbr} vs {a_abbr} 的数据，跳过。")
+                    continue
+                h_expected = (h_stat_espn['ppg'] + a_stat_espn['opp_ppg']) / 2 + 2.5
+                a_expected = (a_stat_espn['ppg'] + h_stat_espn['opp_ppg']) / 2 - 2.5
+                h_name, a_name = h_stat_espn['name'], a_stat_espn['name']
+            else:
+                # 使用 DunkAPI 高阶数据
+                game_pace = (h_stat['pace'] + a_stat['pace']) / 2.0
+                h_expected = (h_stat['ortg'] * a_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) + 2.5
+                a_expected = (a_stat['ortg'] * h_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) - 2.5
+                h_name, a_name = h_stat['name'], a_stat['name']
         else:
-            # 降级逻辑：使用旧版的场均得分公式
+            # 全局降级：使用旧版的场均得分公式
             h_stat = get_espn_team_stat(h_abbr)
             a_stat = get_espn_team_stat(a_abbr)
             if not h_stat or not a_stat: continue

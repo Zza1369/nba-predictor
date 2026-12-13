@@ -4,20 +4,13 @@ import pandas as pd
 import glob
 import time
 import asyncio
+import json
 from datetime import datetime, timedelta
 from scipy.stats import norm
 
-# 引入 fastbreak
-try:
-    from fastbreak.clients import NBAClient
-    from fastbreak.endpoints import LeagueDashTeamStats
-    HAS_FASTBREAK = True
-except ImportError:
-    HAS_FASTBREAK = False
-    print("⚠️ 未安装 fastbreak，将默认使用 ESPN 数据。")
-
 FIXTURES_CSV = "nba_fixtures.csv"
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY")
+DUNKAPI_KEY = os.environ.get("DUNKAPI_API_KEY")
 
 TEAM_IDS = {
     "ATL": 1, "BOS": 2, "NOP": 3, "CHI": 4, "CLE": 5, "DAL": 6, "DEN": 7, "DET": 8, 
@@ -56,38 +49,58 @@ def push_to_wechat(md_text):
     except Exception as e:
         print(f"微信异常: {e}")
 
-# ================= 方案 A：fastbreak 高阶数据 =================
-async def _fetch_fastbreak_data():
-    async with NBAClient() as client:
-        stats = await client.get(LeagueDashTeamStats(season="2025-26", measure_type_detailed_defense="Advanced"))
-        return stats.to_pandas()
-
-def get_fastbreak_stats():
-    if not HAS_FASTBREAK:
+# ================= 方案 A：DunkAPI 高阶数据 =================
+def get_dunkapi_stats():
+    """通过 DunkAPI 一次性拉取全联盟 30 队的高阶数据"""
+    if not DUNKAPI_KEY:
+        print("⚠️ 未配置 DUNKAPI_API_KEY")
         return {}, 114.5
-        
-    print("正在尝试通过 fastbreak 拉取全联盟高阶数据...")
+    
+    print("正在通过 DunkAPI 拉取全联盟高阶数据...")
     stats_dict = {}
     league_avg_ortg = 114.5
     
+    url = "https://mcp.dunkapi.com/v1/get_team_stats"
+    headers = {
+        "x-api-key": DUNKAPI_KEY,
+        "Content-Type": "application/json"
+    }
+    payload = {"season": 2026, "league": "nba"}  # 2025-26 赛季
+    
     try:
-        df = asyncio.run(asyncio.wait_for(_fetch_fastbreak_data(), timeout=10.0))
-        league_avg_ortg = df['OFF_RATING'].mean()
-        for _, row in df.iterrows():
-            team_name = row['TEAM_NAME']
-            abbr = next((k for k, v in ABBR_TO_FULL.items() if v == team_name), None)
+        r = requests.post(url, headers=headers, json=payload, timeout=30)
+        if r.status_code != 200:
+            print(f"❌ DunkAPI 返回状态码 {r.status_code}: {r.text[:200]}")
+            return {}, 114.5
+            
+        data = r.json()
+        teams_data = data.get("data", {}).get("teams", [])
+        
+        if not teams_data:
+            print("❌ DunkAPI 返回数据为空")
+            return {}, 114.5
+            
+        # 计算联盟平均进攻效率（用于归一化）
+        ortgs = [t.get("off_rating", 0) for t in teams_data if t.get("off_rating")]
+        if ortgs:
+            league_avg_ortg = sum(ortgs) / len(ortgs)
+        
+        for t in teams_data:
+            abbr = t.get("abbrev", "").upper()
             if not abbr: continue
             
             stats_dict[abbr] = {
                 "name": TEAM_CN.get(abbr, abbr),
-                "ortg": float(row['OFF_RATING']),
-                "drtg": float(row['DEF_RATING']),
-                "pace": float(row['PACE'])
+                "ortg": float(t.get("off_rating", 0)),
+                "drtg": float(t.get("def_rating", 0)),
+                "pace": float(t.get("pace", 100))
             }
-        print("✅ fastbreak 高阶数据拉取成功！")
+            
+        print(f"✅ DunkAPI 高阶数据拉取成功！球队数: {len(stats_dict)} | 联盟平均ORtg: {league_avg_ortg:.1f}")
         return stats_dict, league_avg_ortg
+        
     except Exception as e:
-        print(f"❌ fastbreak 拉取失败或超时: {e}")
+        print(f"❌ DunkAPI 请求失败: {e}")
         return {}, 114.5
 
 # ================= 方案 B：ESPN 基础数据兜底 =================
@@ -107,7 +120,7 @@ def get_espn_team_stat(team_abbr):
     except Exception:
         return None
 
-# ================= 赔率与复盘逻辑 =================
+# ================= 赔率与复盘 =================
 def fetch_all_nba_odds():
     if not ODDS_API_KEY: return {}
     print("正在批量拉取全联盟 NBA 赔率...")
@@ -232,6 +245,7 @@ def get_performance_report():
         md += "暂无已结算的比赛。\n\n"
     return md
 
+# ================= 主流程 =================
 def main():
     try:
         fixtures = pd.read_csv(FIXTURES_CSV, encoding="utf-8-sig")
@@ -239,16 +253,17 @@ def main():
         print("找不到 nba_fixtures.csv")
         return
 
-    league_stats, league_avg_ortg = get_fastbreak_stats()
+    # 1. 优先 DunkAPI，失败则降级 ESPN
+    league_stats, league_avg_ortg = get_dunkapi_stats()
     is_fallback = len(league_stats) == 0
     if is_fallback:
-        print("⚠️ 已切换至备用方案：ESPN 场均基础数据")
+        print("⚠️ DunkAPI 不可用，已切换至备用方案：ESPN 场均基础数据")
         
     nba_odds_cache = fetch_all_nba_odds()
 
     md = f"🏀 NBA 量化预测 ({datetime.now().strftime('%m-%d')})\n\n"
     if is_fallback:
-        md += "⚠️ **【注意】高阶数据接口超时，本次已自动降级为场均基础算法**\n\n"
+        md += "⚠️ **【注意】DunkAPI 接口异常，本次已自动降级为场均基础算法**\n\n"
 
     results_to_save = []
 
@@ -271,11 +286,10 @@ def main():
             oh = api_data["h2h"]["h"]
             oa = api_data["h2h"]["a"]
             total_line = api_data.get("totals", {}).get("line", 225.5)
-            has_real_line = True
         else:
             oh, oa, total_line = None, None, 225.5
-            has_real_line = False
 
+        # 👇 根据是否有高阶数据，走不同计算逻辑
         if not is_fallback:
             h_stat = league_stats.get(h_abbr)
             a_stat = league_stats.get(a_abbr)
@@ -286,6 +300,7 @@ def main():
             a_expected = (a_stat['ortg'] * h_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) - 2.5
             h_name, a_name = h_stat['name'], a_stat['name']
         else:
+            # 降级逻辑：使用旧版的场均得分公式
             h_stat = get_espn_team_stat(h_abbr)
             a_stat = get_espn_team_stat(a_abbr)
             if not h_stat or not a_stat: continue
@@ -334,8 +349,8 @@ def main():
             
         md += f"🔮 分差区间：{win_team}赢 1-5分({prob_1_5:.1%}) | 6-10分({prob_6_10:.1%}) | 11-15分({prob_11_15:.1%})\n\n"
 
-        # 👇 核心：防诱盘保护机制（差值 >= 8 分）
-        if has_real_line and abs(total - total_line) >= 8.0:
+        # 防诱盘保护机制
+        if oh and abs(total - total_line) >= 8.0:
             md += f"⚠️ **【防诱盘警告】总分严重背离！(理论 {total:.1f} vs 盘口 {total_line:.1f})**\n\n"
             md += f"💡 大概率有主力轮休或庄家剧本，**建议放弃本场大小分！**\n\n"
         else:

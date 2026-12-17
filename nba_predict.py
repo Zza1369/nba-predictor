@@ -166,8 +166,8 @@ def get_performance_report():
     pred_files = sorted(glob.glob("nba_predictions_*.csv"))
     if not pred_files: return "📊 历史战绩：暂无记录\n"
 
-    total, win_hits, ou_hits = 0, 0, 0
-    history_wl, history_ou = [], []
+    total, win_hits, ou_hits, total_hits = 0, 0, 0, 0
+    history_wl, history_ou, history_total = [], [], []
     details = []
     seen_matches = set()
 
@@ -189,26 +189,38 @@ def get_performance_report():
                     act_h, act_a = actuals[key]
                     pred_h, pred_a = row["pred_h"], row["pred_a"]
                     
+                    # 1. 胜负对错
                     pred_win = "H" if pred_h > pred_a else "A"
                     act_win = "H" if act_h > act_a else "A"
                     win_ok = (pred_win == act_win)
                     
+                    # 2. 大小分方向对错
                     total_line = row.get("total_line", 225.5)
                     pred_over = (pred_h + pred_a) > total_line
                     act_over = (act_h + act_a) > total_line
                     ou_ok = (pred_over == act_over)
 
+                    # 3. 总分±1.5以内算准确
+                    pred_total = pred_h + pred_a
+                    act_total = act_h + act_a
+                    total_diff = act_total - pred_total
+                    total_ok = abs(total_diff) <= 1.5
+
                     total += 1
                     if win_ok: win_hits += 1
                     if ou_ok: ou_hits += 1
+                    if total_ok: total_hits += 1
                     
                     history_wl.append(1 if win_ok else 0)
                     history_ou.append(1 if ou_ok else 0)
+                    history_total.append(1 if total_ok else 0)
                     seen_matches.add(key)
                     
                     details.append({
                         "match": f"{TEAM_CN.get(h, h)} vs {TEAM_CN.get(a, a)}", 
-                        "act": f"{act_h}-{act_a}", "win": win_ok, "ou": ou_ok
+                        "act": f"{act_h}-{act_a}", "win": win_ok, "ou": ou_ok,
+                        "pred_total": pred_total, "act_total": act_total,
+                        "total_diff": total_diff, "total_ok": total_ok
                     })
         except Exception: pass
 
@@ -216,11 +228,14 @@ def get_performance_report():
     if total > 0:
         wl_rate = win_hits/total
         ou_rate = ou_hits/total
+        total_rate = total_hits/total
         
-        wl_trend, ou_trend = "样本不足", "样本不足"
+        wl_trend, ou_trend, total_trend = "样本不足", "样本不足", "样本不足"
         if len(history_wl) >= 10:
             recent_wl = sum(history_wl[-10:]) / 10
             recent_ou = sum(history_ou[-10:]) / 10
+            recent_total = sum(history_total[-10:]) / 10
+            
             if recent_wl < wl_rate - 0.15: wl_trend = "↓连降"
             elif recent_wl > wl_rate + 0.15: wl_trend = "↑回升"
             else: wl_trend = "→持平"
@@ -229,9 +244,20 @@ def get_performance_report():
             elif recent_ou > ou_rate + 0.15: ou_trend = "↑回升"
             else: ou_trend = "→持平"
 
-        md += f"已结算 {total} 场 | 🎯 胜负: {wl_rate:.1%} ({wl_trend}) | 📈 大小: {ou_rate:.1%} ({ou_trend})\n\n"
+            if recent_total < total_rate - 0.15: total_trend = "↓连降"
+            elif recent_total > total_rate + 0.15: total_trend = "↑回升"
+            else: total_trend = "→持平"
+
+        md += f"已结算 {total} 场\n\n"
+        md += f"🎯 胜负命中: {wl_rate:.1%} ({wl_trend})\n\n"
+        md += f"📈 大小方向: {ou_rate:.1%} ({ou_trend})\n\n"
+        md += f"🎯 总分±1.5: {total_rate:.1%} ({total_trend})\n\n"
+        
+        md += "近期明细 (最近3场):\n\n"
         for d in details[-3:]:
-            md += f"🔸 {d['match']} (实际 {d['act']}) | 胜负{'✅' if d['win'] else '❌'} | 大小{'✅' if d['ou'] else '❌'}\n\n"
+            diff_str = f"{d['total_diff']:+.1f}"
+            md += f"🔸 {d['match']} (实际 {d['act']} | 总{d['act_total']:.0f})\n\n"
+            md += f"   胜负{'✅' if d['win'] else '❌'} 大小{'✅' if d['ou'] else '❌'} | 预总{d['pred_total']:.1f} vs 实总{d['act_total']:.0f} (差{diff_str}) {'✅' if d['total_ok'] else '❌'}\n\n"
     else:
         md += "暂无已结算的比赛。\n\n"
     return md
@@ -244,7 +270,6 @@ def main():
         print("找不到 nba_fixtures.csv")
         return
 
-    # 1. 优先 DunkAPI，失败则降级 ESPN
     league_stats, league_avg_ortg = get_dunkapi_stats()
     is_fallback = len(league_stats) == 0
     if is_fallback:
@@ -280,29 +305,22 @@ def main():
         else:
             oh, oa, total_line = None, None, 225.5
 
-        # 👇 计算逻辑：严格区分高低阶数据，防止找不到 key 报错
         if not is_fallback:
             h_stat = league_stats.get(h_abbr)
             a_stat = league_stats.get(a_abbr)
             if not h_stat or not a_stat:
-                # DunkAPI 缺特定球队，尝试局部降级到 ESPN
-                print(f"⚠️ DunkAPI 缺失 {h_abbr} 或 {a_abbr}，尝试 ESPN 兜底...")
                 h_stat_espn = get_espn_team_stat(h_abbr)
                 a_stat_espn = get_espn_team_stat(a_abbr)
-                if not h_stat_espn or not a_stat_espn: 
-                    print(f"❌ 彻底找不到 {h_abbr} vs {a_abbr} 的数据，跳过。")
-                    continue
+                if not h_stat_espn or not a_stat_espn: continue
                 h_expected = (h_stat_espn['ppg'] + a_stat_espn['opp_ppg']) / 2 + 2.5
                 a_expected = (a_stat_espn['ppg'] + h_stat_espn['opp_ppg']) / 2 - 2.5
                 h_name, a_name = h_stat_espn['name'], a_stat_espn['name']
             else:
-                # 使用 DunkAPI 高阶数据
                 game_pace = (h_stat['pace'] + a_stat['pace']) / 2.0
                 h_expected = (h_stat['ortg'] * a_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) + 2.5
                 a_expected = (a_stat['ortg'] * h_stat['drtg'] / league_avg_ortg) * (game_pace / 100.0) - 2.5
                 h_name, a_name = h_stat['name'], a_stat['name']
         else:
-            # 全局降级：使用旧版的场均得分公式
             h_stat = get_espn_team_stat(h_abbr)
             a_stat = get_espn_team_stat(a_abbr)
             if not h_stat or not a_stat: continue
@@ -351,7 +369,6 @@ def main():
             
         md += f"🔮 分差区间：{win_team}赢 1-5分({prob_1_5:.1%}) | 6-10分({prob_6_10:.1%}) | 11-15分({prob_11_15:.1%})\n\n"
 
-        # 防诱盘保护机制
         if oh and abs(total - total_line) >= 8.0:
             md += f"⚠️ **【防诱盘警告】总分严重背离！(理论 {total:.1f} vs 盘口 {total_line:.1f})**\n\n"
             md += f"💡 大概率有主力轮休或庄家剧本，**建议放弃本场大小分！**\n\n"

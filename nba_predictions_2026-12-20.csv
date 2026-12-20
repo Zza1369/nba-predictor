@@ -1,0 +1,11 @@
+﻿home,away,pred_h,pred_a,spread_fused,spread_line_h,spread_pick,total_line,total_fused,ou_pick,is_fallback
+BKN,WAS,115.27,110.54,3.99,-3.5,H,223.5,224.42,大,True
+TOR,HOU,113.46,110.82,-5.98,7.5,H,223.0,223.51,大,False
+MEM,PHX,112.92,115.22,1.78,-4.5,A,222.5,224.76,大,False
+CLE,UTA,116.19,111.34,6.44,-7.5,A,239.0,237.28,小,True
+MIA,SAC,126.99,109.48,15.1,-13.5,H,233.5,234.69,大,False
+ATL,OKC,111.89,115.68,-2.41,1.5,A,224.5,225.73,大,False
+NOP,SAS,110.81,112.45,-9.17,10.5,H,226.0,224.9,小,True
+MIL,GSW,114.33,112.81,-2.69,5.5,H,232.5,230.36,小,True
+BOS,DET,113.68,108.97,6.38,-7.5,A,213.0,214.45,大,False
+LAC,IND,122.16,108.04,14.11,,H,230.2,230.2,大,False

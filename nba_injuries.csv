@@ -1,4 +1,8 @@
 team,attack_mult,defense_mult
-PHI,0.88,1.08
-NYK,0.92,1.00
-BOS,0.95,1.00
+PHI,0.90,1.03
+NYK,0.85,1.00
+SAC,0.88,1.00
+MIL,0.75,1.00
+IND,0.80,1.00
+LAC,0.88,1.02
+MIA,0.95,1.00

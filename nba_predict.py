@@ -10,6 +10,7 @@ import numpy as np
 warnings.filterwarnings("ignore")
 
 FIXTURES_CSV = "nba_fixtures.csv"
+INJURIES_CSV = "nba_injuries.csv"
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY")
 DUNKAPI_KEY = os.environ.get("DUNKAPI_API_KEY")
 
@@ -42,14 +43,23 @@ ABBR_TO_FULL = {
 STD_DEV_SPREAD = 12.5
 STD_DEV_TOTAL = 18.0
 
-# 市场融合权重
-WEIGHT_THEORY = 0.4
-WEIGHT_MARKET = 0.6
-# 严重背离时市场接管权重
+# 默认盘口融合：理论40% + 市场60%
+WEIGHT_THEORY = 0.40
+WEIGHT_MARKET = 0.60
+
+# 伤病或ESPN降级时：理论降权，盘口主导
+WEIGHT_THEORY_RISK = 0.25
+WEIGHT_MARKET_RISK = 0.75
+
+# 严重背离时盘口接管
 WEIGHT_THEORY_DIVERGE = 0.15
 WEIGHT_MARKET_DIVERGE = 0.85
 DIVERGE_THRESHOLD = 8.0
 HIGH_RISK_THRESHOLD = 12.0
+
+# 伤病系数阻尼：避免单场波动过大（偏离1.0的幅度打5折）
+INJ_DAMP = 0.50
+
 
 def push_to_wechat(md_text):
     key = os.environ.get("SERVERCHAN_KEY")
@@ -64,12 +74,14 @@ def push_to_wechat(md_text):
     except Exception as e:
         print(f"微信异常: {e}")
 
+
 def safe_median(vals, default=None):
     if not vals:
         return default
     return float(np.median(vals))
 
-def ev_kelly_tag(prob, odds, label, is_fallback=False):
+
+def ev_kelly_tag(prob, odds, label, risk_flag=False):
     if odds is None or odds <= 1.0:
         return ""
     ev = prob * odds - 1.0
@@ -77,10 +89,40 @@ def ev_kelly_tag(prob, odds, label, is_fallback=False):
     if ev > 0.35:
         return f"⚠️ {label}异常高EV({ev:.1%},诱盘陷阱,放弃)"
     if ev > 0.05:
-        if is_fallback:
-            return f"{label}EV +{ev:.1%} (ESPN降级场次,谨慎)"
+        if risk_flag:
+            return f"{label}EV +{ev:.1%} (伤病/降级场次,谨慎)"
         return f"{label}EV +{ev:.1%} (凯利 {kelly:.1%})"
     return ""
+
+
+def load_injuries():
+    injuries = {}
+    try:
+        df = pd.read_csv(INJURIES_CSV, encoding="utf-8-sig")
+        for _, row in df.iterrows():
+            team = str(row.get("team", "")).strip()
+            if not team:
+                continue
+            atk = float(row["attack_mult"]) if pd.notna(row.get("attack_mult")) else 1.0
+            dfn = float(row["defense_mult"]) if pd.notna(row.get("defense_mult")) else 1.0
+            # 阻尼：避免用户输入0.8之类导致单场巨幅波动
+            atk_eff = 1.0 + (atk - 1.0) * INJ_DAMP
+            dfn_eff = 1.0 + (dfn - 1.0) * INJ_DAMP
+            injuries[team.upper()] = {"attack": atk_eff, "defense": dfn_eff, "raw_attack": atk, "raw_defense": dfn}
+            injuries[team] = injuries[team.upper()]
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"NBA伤病文件解析失败: {e}")
+    return injuries
+
+
+def get_inj(injuries, abbr, cn_name, full_name):
+    for k in [abbr.upper(), cn_name, full_name]:
+        if k in injuries:
+            return injuries[k]
+    return {"attack": 1.0, "defense": 1.0, "raw_attack": 1.0, "raw_defense": 1.0}
+
 
 # ================= 方案 A：DunkAPI 高阶数据 =================
 def get_dunkapi_stats():
@@ -130,6 +172,7 @@ def get_dunkapi_stats():
         print(f"❌ DunkAPI 请求失败: {e}")
         return {}, 114.5
 
+
 # ================= 方案 B：ESPN 基础数据兜底 =================
 def get_espn_team_stat(team_abbr):
     team_id = TEAM_IDS.get(team_abbr.upper())
@@ -150,7 +193,8 @@ def get_espn_team_stat(team_abbr):
     except Exception:
         return None
 
-# ================= 赔率：h2h + spreads + totals 全抓取 =================
+
+# ================= 赔率：h2h + spreads + totals =================
 def fetch_all_nba_odds():
     if not ODDS_API_KEY:
         return {}
@@ -237,10 +281,7 @@ def fetch_all_nba_odds():
                             total_lines.append(ov_p if ov_p is not None else un_p)
 
             res = {
-                "h2h": {
-                    "h": safe_median(h2h_h),
-                    "a": safe_median(h2h_a),
-                },
+                "h2h": {"h": safe_median(h2h_h), "a": safe_median(h2h_a)},
                 "spreads": {
                     "h_line": safe_median(spread_h_lines),
                     "a_line": safe_median(spread_a_lines),
@@ -261,6 +302,7 @@ def fetch_all_nba_odds():
         print(f"拉取 NBA 赔率异常: {e}")
 
     return cache
+
 
 def get_actual_results(date_str):
     fmt_date = date_str.replace("-", "")
@@ -285,6 +327,7 @@ def get_actual_results(date_str):
         pass
     return results
 
+
 def trend_label(hist, total_rate):
     if len(hist) < 10:
         return "样本不足"
@@ -295,13 +338,16 @@ def trend_label(hist, total_rate):
         return "↑回升"
     return "→持平"
 
+
 def get_performance_report():
     pred_files = sorted(glob.glob("nba_predictions_*.csv"))
     if not pred_files:
         return "📊 历史战绩：暂无记录\n"
 
     total = win_hits = spread_hits = ou_hits = total_hits = 0
-    spread_total = ou_total = 0
+    ou_total = 0
+    spread_profit = ou_profit = 0.0
+    spread_bets = ou_bets = 0
 
     history_wl, history_spread, history_ou, history_total = [], [], [], []
     details = []
@@ -332,42 +378,56 @@ def get_performance_report():
 
                 act_h, act_a = actuals[key]
                 act_total = act_h + act_a
+                act_margin = act_h - act_a
+
                 pred_h = float(row.get("pred_h", 0))
                 pred_a = float(row.get("pred_a", 0))
-                pred_total = pred_h + pred_a
+                pred_total_theory = pred_h + pred_a
 
-                # 1. 胜负对错
+                pred_h_fused = row.get("pred_h_fused", np.nan)
+                pred_a_fused = row.get("pred_a_fused", np.nan)
+                total_fused = row.get("total_fused", np.nan)
+                spread_fused = row.get("spread_fused", np.nan)
+
+                if pd.notna(total_fused):
+                    pred_total = float(total_fused)
+                elif pd.notna(pred_h_fused) and pd.notna(pred_a_fused):
+                    pred_total = float(pred_h_fused) + float(pred_a_fused)
+                else:
+                    pred_total = pred_total_theory
+
+                # 胜负
                 pred_win = "H" if pred_h > pred_a else "A"
                 act_win = "H" if act_h > act_a else "A"
                 win_ok = (pred_win == act_win)
 
-                # 2. 让分对错
+                # 让分
                 sp_line = row.get("spread_line_h", np.nan)
                 sp_pick = str(row.get("spread_pick", "")).strip()
+                spread_ok = None
                 if pd.notna(sp_line) and sp_pick in ["H", "A"]:
                     sp_line = float(sp_line)
-                    act_margin = act_h - act_a
-                    if sp_pick == "H":
-                        spread_ok = act_margin > -sp_line
-                    else:
-                        spread_ok = act_margin < -sp_line
+                    spread_ok = (act_margin > -sp_line) if sp_pick == "H" else (act_margin < -sp_line)
+                    sp_price = row.get("spread_price_h" if sp_pick == "H" else "spread_price_a", np.nan)
+                    if pd.notna(sp_price) and float(sp_price) > 1.0:
+                        spread_profit += (float(sp_price) - 1.0) if spread_ok else -1.0
+                        spread_bets += 1
                 else:
                     spread_ok = (pred_win == act_win)
 
-                # 3. 大小方向对错
+                # 大小
                 total_line = row.get("total_line", np.nan)
                 ou_pick_saved = str(row.get("ou_pick", "")).strip()
                 ou_ok = None
-                if pd.notna(total_line):
+                if pd.notna(total_line) and ou_pick_saved in ["大", "小"]:
                     total_line = float(total_line)
                     act_over = act_total > total_line
-                    if ou_pick_saved in ["大", "小"]:
-                        ou_ok = (ou_pick_saved == "大" and act_over) or (ou_pick_saved == "小" and not act_over)
-                    else:
-                        pred_over = pred_total > total_line
-                        ou_ok = (pred_over == act_over)
+                    ou_ok = (ou_pick_saved == "大" and act_over) or (ou_pick_saved == "小" and not act_over)
+                    ou_price = row.get("over_price" if ou_pick_saved == "大" else "under_price", np.nan)
+                    if pd.notna(ou_price) and float(ou_price) > 1.0:
+                        ou_profit += (float(ou_price) - 1.0) if ou_ok else -1.0
+                        ou_bets += 1
 
-                # 4. 总分误差（±5）
                 total_diff = act_total - pred_total
                 total_ok = abs(total_diff) <= 5.0
 
@@ -417,9 +477,15 @@ def get_performance_report():
 
         md += f"已结算 {total} 场\n\n"
         md += f"🎯 胜负命中: {wl_rate:.1%} ({wl_trend})\n\n"
-        md += f"⚖️ 让分命中: {sp_rate:.1%} ({sp_trend})\n\n"
+        md += f"⚖️ 让分命中: {sp_rate:.1%} ({sp_trend})"
+        if spread_bets > 0:
+            md += f" | 模拟ROI: {spread_profit/spread_bets:+.1%}({spread_bets}注)"
+        md += "\n\n"
         if ou_total > 0:
-            md += f"📈 大小方向: {ou_rate:.1%} ({ou_trend}, {ou_total}场)\n\n"
+            md += f"📈 大小方向: {ou_rate:.1%} ({ou_trend}, {ou_total}场)"
+            if ou_bets > 0:
+                md += f" | 模拟ROI: {ou_profit/ou_bets:+.1%}({ou_bets}注)"
+            md += "\n\n"
         else:
             md += "📈 大小方向: 暂无盘口样本\n\n"
         md += f"🎯 总分±5: {total_rate:.1%} ({total_trend})\n\n"
@@ -433,12 +499,29 @@ def get_performance_report():
                 f"   胜负{'✅' if d['win'] else '❌'} "
                 f"让分{'✅' if d['spread'] else '❌'} "
                 f"大小{ou_mark} | "
-                f"预总{d['pred_total']:.1f} vs 实总{d['act_total']:.0f} (差{diff_str}) "
+                f"融合总{d['pred_total']:.1f} vs 实总{d['act_total']:.0f} (差{diff_str}) "
                 f"{'✅' if d['total_ok'] else '❌'}\n\n"
             )
     else:
         md += "暂无已结算的比赛。\n\n"
     return md
+
+
+def fuse_value(theory, market, risk_flag=False):
+    if market is None:
+        return float(theory), False, False
+
+    market = float(market)
+    diff = abs(float(theory) - market)
+
+    if diff >= HIGH_RISK_THRESHOLD:
+        return market, True, True
+    if diff >= DIVERGE_THRESHOLD:
+        return WEIGHT_THEORY_DIVERGE * float(theory) + WEIGHT_MARKET_DIVERGE * market, True, False
+    if risk_flag:
+        return WEIGHT_THEORY_RISK * float(theory) + WEIGHT_MARKET_RISK * market, False, False
+    return WEIGHT_THEORY * float(theory) + WEIGHT_MARKET * market, False, False
+
 
 # ================= 主流程 =================
 def main():
@@ -453,11 +536,12 @@ def main():
     if is_fallback:
         print("⚠️ DunkAPI 不可用，已切换至备用方案：ESPN 场均基础数据")
 
+    injuries = load_injuries()
     nba_odds_cache = fetch_all_nba_odds()
 
     md = f"🏀 NBA 量化预测 ({datetime.now().strftime('%m-%d')})\n\n"
     if is_fallback:
-        md += "⚠️ **【注意】DunkAPI 接口异常，本次已自动降级为场均基础算法，大小/让分谨慎**\n\n"
+        md += "⚠️ **【注意】DunkAPI 接口异常，本次已自动降级为场均基础算法，大小/让分轻注**\n\n"
 
     results_to_save = []
 
@@ -467,6 +551,8 @@ def main():
         if h_abbr not in TEAM_CN or a_abbr not in TEAM_CN:
             continue
 
+        h_cn = TEAM_CN.get(h_abbr, h_abbr)
+        a_cn = TEAM_CN.get(a_abbr, a_abbr)
         h_full = ABBR_TO_FULL.get(h_abbr, h_abbr)
         a_full = ABBR_TO_FULL.get(a_abbr, a_abbr)
 
@@ -494,13 +580,19 @@ def main():
             mkt_spread_h_price = mkt_spread_a_price = None
             mkt_total = mkt_over_price = mkt_under_price = None
 
-        # 兼容只有单边盘口
         if mkt_spread_h is None and mkt_spread_a is not None:
             mkt_spread_h = -float(mkt_spread_a)
         if mkt_spread_a is None and mkt_spread_h is not None:
             mkt_spread_a = -float(mkt_spread_h)
 
         match_fallback = is_fallback
+        h_inj = get_inj(injuries, h_abbr, h_cn, h_full)
+        a_inj = get_inj(injuries, a_abbr, a_cn, a_full)
+        inj_adjusted = (
+            h_inj["attack"] != 1.0 or h_inj["defense"] != 1.0 or
+            a_inj["attack"] != 1.0 or a_inj["defense"] != 1.0
+        )
+        risk_flag = match_fallback or inj_adjusted
 
         if not is_fallback:
             h_stat = league_stats.get(h_abbr)
@@ -510,85 +602,68 @@ def main():
                 a_stat_espn = get_espn_team_stat(a_abbr)
                 if not h_stat_espn or not a_stat_espn:
                     continue
-                h_expected = (h_stat_espn["ppg"] + a_stat_espn["opp_ppg"]) / 2.0 + 2.5
-                a_expected = (a_stat_espn["ppg"] + h_stat_espn["opp_ppg"]) / 2.0 - 2.5
+                h_expected = (h_stat_espn["ppg"] * h_inj["attack"] + a_stat_espn["opp_ppg"] * a_inj["defense"]) / 2.0 + 2.5
+                a_expected = (a_stat_espn["ppg"] * a_inj["attack"] + h_stat_espn["opp_ppg"] * h_inj["defense"]) / 2.0 - 2.5
                 h_name, a_name = h_stat_espn["name"], a_stat_espn["name"]
                 match_fallback = True
+                risk_flag = True
             else:
                 game_pace = (h_stat["pace"] + a_stat["pace"]) / 2.0
-                h_expected = (h_stat["ortg"] * a_stat["drtg"] / league_avg_ortg) * (game_pace / 100.0) + 2.5
-                a_expected = (a_stat["ortg"] * h_stat["drtg"] / league_avg_ortg) * (game_pace / 100.0) - 2.5
+                h_ortg = h_stat["ortg"] * h_inj["attack"]
+                h_drtg = h_stat["drtg"] * h_inj["defense"]
+                a_ortg = a_stat["ortg"] * a_inj["attack"]
+                a_drtg = a_stat["drtg"] * a_inj["defense"]
+                h_expected = (h_ortg * a_drtg / league_avg_ortg) * (game_pace / 100.0) + 2.5
+                a_expected = (a_ortg * h_drtg / league_avg_ortg) * (game_pace / 100.0) - 2.5
                 h_name, a_name = h_stat["name"], a_stat["name"]
         else:
             h_stat_espn = get_espn_team_stat(h_abbr)
             a_stat_espn = get_espn_team_stat(a_abbr)
             if not h_stat_espn or not a_stat_espn:
                 continue
-            h_expected = (h_stat_espn["ppg"] + a_stat_espn["opp_ppg"]) / 2.0 + 2.5
-            a_expected = (a_stat_espn["ppg"] + h_stat_espn["opp_ppg"]) / 2.0 - 2.5
+            h_expected = (h_stat_espn["ppg"] * h_inj["attack"] + a_stat_espn["opp_ppg"] * a_inj["defense"]) / 2.0 + 2.5
+            a_expected = (a_stat_espn["ppg"] * a_inj["attack"] + h_stat_espn["opp_ppg"] * h_inj["defense"]) / 2.0 - 2.5
             h_name, a_name = h_stat_espn["name"], a_stat_espn["name"]
             match_fallback = True
 
         theory_spread = h_expected - a_expected
         theory_total = h_expected + a_expected
 
-        # ================= 让分盘口融合 =================
-        spread_diverged = False
-        spread_high_risk = False
+        # 盘口主队分差
         market_spread_home = None
         if mkt_spread_h is not None:
             market_spread_home = -float(mkt_spread_h)
         elif mkt_spread_a is not None:
             market_spread_home = float(mkt_spread_a)
 
-        if market_spread_home is not None:
-            diff_sp = abs(theory_spread - market_spread_home)
-            if diff_sp >= HIGH_RISK_THRESHOLD:
-                spread_fused = market_spread_home
-                spread_diverged = True
-                spread_high_risk = True
-            elif diff_sp >= DIVERGE_THRESHOLD:
-                spread_fused = WEIGHT_THEORY_DIVERGE * theory_spread + WEIGHT_MARKET_DIVERGE * market_spread_home
-                spread_diverged = True
-            else:
-                spread_fused = WEIGHT_THEORY * theory_spread + WEIGHT_MARKET * market_spread_home
-        else:
-            spread_fused = theory_spread
+        spread_fused, spread_diverged, spread_high_risk = fuse_value(theory_spread, market_spread_home, risk_flag)
+        total_fused, total_diverged, total_high_risk = fuse_value(theory_total, mkt_total, risk_flag)
 
-        # ================= 总分盘口融合 =================
-        total_diverged = False
-        total_high_risk = False
-        if mkt_total is not None:
-            mkt_total = float(mkt_total)
-            diff_t = abs(theory_total - mkt_total)
-            if diff_t >= HIGH_RISK_THRESHOLD:
-                total_fused = mkt_total
-                total_diverged = True
-                total_high_risk = True
-            elif diff_t >= DIVERGE_THRESHOLD:
-                total_fused = WEIGHT_THEORY_DIVERGE * theory_total + WEIGHT_MARKET_DIVERGE * mkt_total
-                total_diverged = True
-            else:
-                total_fused = WEIGHT_THEORY * theory_total + WEIGHT_MARKET * mkt_total
-            total_line = mkt_total
-        else:
-            total_fused = theory_total
-            total_line = round(total_fused, 1)
+        # 融合后的主客比分
+        h_fused = (total_fused + spread_fused) / 2.0
+        a_fused = (total_fused - spread_fused) / 2.0
 
-        # ================= 概率计算 =================
+        # 概率
         home_win_prob = 1.0 - norm.cdf(0, loc=spread_fused, scale=STD_DEV_SPREAD)
         away_win_prob = 1.0 - home_win_prob
 
         if mkt_spread_h is not None:
             cover_threshold = -float(mkt_spread_h)
             home_cover_prob = 1.0 - norm.cdf(cover_threshold, loc=spread_fused, scale=STD_DEV_SPREAD)
+            spread_pick = "H" if home_cover_prob >= 0.5 else "A"
         else:
             home_cover_prob = home_win_prob
+            spread_pick = "H" if spread_fused >= 0 else "A"
         away_cover_prob = 1.0 - home_cover_prob
-        spread_pick = "H" if home_cover_prob >= 0.5 else "A"
 
-        over_prob = 1.0 - norm.cdf(total_line, loc=total_fused, scale=STD_DEV_TOTAL)
-        ou_pick = "大" if over_prob >= 0.5 else "小"
+        if mkt_total is not None:
+            total_line = float(mkt_total)
+            over_prob = 1.0 - norm.cdf(total_line, loc=total_fused, scale=STD_DEV_TOTAL)
+            ou_pick = "大" if over_prob >= 0.5 else "小"
+        else:
+            total_line = np.nan
+            over_prob = 0.5
+            ou_pick = ""
 
         abs_spread = abs(spread_fused)
         prob_1_5 = norm.cdf(5, loc=abs_spread, scale=STD_DEV_SPREAD) - norm.cdf(0, loc=abs_spread, scale=STD_DEV_SPREAD)
@@ -599,11 +674,13 @@ def main():
         # ================= 输出 =================
         md += f"【{h_name}(主) vs {a_name}(客)】\n\n"
         if match_fallback:
-            md += "⚠️ **ESPN降级场次：无高阶Pace/ORtg，大小与让分可信度降低**\n\n"
+            md += "⚠️ **ESPN降级场次：无高阶Pace/ORtg，盘口权重提高**\n\n"
+        if inj_adjusted:
+            md += f"🚑 **伤病修正(已阻尼50%)**: {h_cn}(攻{h_inj['attack']:.2f}/防{h_inj['defense']:.2f}) | {a_cn}(攻{a_inj['attack']:.2f}/防{a_inj['defense']:.2f})\n\n"
 
-        md += f"📊 预期比分：{h_expected:.1f} - {a_expected:.1f} | 理论分差：{theory_spread:+.1f}\n\n"
+        md += f"📊 理论比分：{h_expected:.1f} - {a_expected:.1f} | 理论分差：{theory_spread:+.1f}\n\n"
+        md += f"🔗 融合比分：{h_fused:.1f} - {a_fused:.1f} | 融合分差：{spread_fused:+.1f} | 融合总分：{total_fused:.1f}\n\n"
 
-        # 让分胜负
         if mkt_spread_h is not None:
             if mkt_spread_h < 0:
                 sp_desc = f"主让 {abs(mkt_spread_h):.1f}"
@@ -611,26 +688,27 @@ def main():
                 sp_desc = f"主受让 {mkt_spread_h:.1f}"
             else:
                 sp_desc = "平手"
-            md += f"⚖️ 盘口让分：{sp_desc} (主 {mkt_spread_h:+.1f} / 客 {mkt_spread_a:+.1f}) | 融合分差：{spread_fused:+.1f}\n\n"
+            md += f"⚖️ 盘口让分：{sp_desc} (主 {mkt_spread_h:+.1f} / 客 {mkt_spread_a:+.1f})\n\n"
             pick_label = f"主赢盘({h_name})" if spread_pick == "H" else f"客赢盘({a_name})"
             pick_prob = home_cover_prob if spread_pick == "H" else away_cover_prob
             md += f"🎯 让分方向：**{pick_label} {pick_prob:.1%}** | 主赢盘 {home_cover_prob:.1%} / 客赢盘 {away_cover_prob:.1%}\n\n"
 
-            sp_ev_h = ev_kelly_tag(home_cover_prob, mkt_spread_h_price, f"主让分({h_name})", match_fallback)
-            sp_ev_a = ev_kelly_tag(away_cover_prob, mkt_spread_a_price, f"客让分({a_name})", match_fallback)
+            sp_ev_h = ev_kelly_tag(home_cover_prob, mkt_spread_h_price, f"主让分({h_name})", risk_flag)
+            sp_ev_a = ev_kelly_tag(away_cover_prob, mkt_spread_a_price, f"客让分({a_name})", risk_flag)
             if spread_high_risk:
-                md += f"⚠️ **【让分严重背离】理论 {theory_spread:+.1f} vs 盘口 {market_spread_home:+.1f}，市场主导，谨慎**\n\n"
+                md += f"⚠️ **【让分严重背离】理论 {theory_spread:+.1f} vs 盘口 {market_spread_home:+.1f}，已完全信盘口**\n\n"
+            elif spread_diverged:
+                md += f"⚠️ **【让分背离】理论 {theory_spread:+.1f} vs 盘口 {market_spread_home:+.1f}，已向盘口收缩**\n\n"
             if sp_ev_h:
                 md += f"🔥🔥 **{sp_ev_h}** 🔥🔥\n\n"
             if sp_ev_a:
                 md += f"🔥🔥 **{sp_ev_a}** 🔥🔥\n\n"
         else:
-            md += f"⚖️ 让分：无盘口 | 参考理论分差 {spread_fused:+.1f}\n\n"
+            md += f"⚖️ 让分：无盘口 | 参考融合分差 {spread_fused:+.1f}\n\n"
 
-        # 胜负参考
         if oh and oa:
-            h_ev_tag = ev_kelly_tag(home_win_prob, oh, "主胜", match_fallback)
-            a_ev_tag = ev_kelly_tag(away_win_prob, oa, "客胜", match_fallback)
+            h_ev_tag = ev_kelly_tag(home_win_prob, oh, "主胜", risk_flag)
+            a_ev_tag = ev_kelly_tag(away_win_prob, oa, "客胜", risk_flag)
             if h_ev_tag:
                 md += f"🔥 {h_ev_tag}\n\n"
             if a_ev_tag:
@@ -638,38 +716,48 @@ def main():
         md += f"🏀 胜负参考：主胜 {home_win_prob:.1%} | 客胜 {away_win_prob:.1%}\n\n"
         md += f"🔮 分差区间：{win_team}赢 1-5分({prob_1_5:.1%}) | 6-10分({prob_6_10:.1%}) | 11-15分({prob_11_15:.1%})\n\n"
 
-        # 大小分
         md += f"📈 理论总分：{theory_total:.1f} | 盘口：{mkt_total if mkt_total is not None else '无'} | 融合总分：{total_fused:.1f}\n\n"
         if total_high_risk:
-            md += f"⚠️ **【防诱盘高危】总分严重背离！(理论 {theory_total:.1f} vs 盘口 {mkt_total:.1f})，建议放弃本场大小分！**\n\n"
+            md += f"⚠️ **【防诱盘高危】总分严重背离！(理论 {theory_total:.1f} vs 盘口 {mkt_total:.1f})，已完全信盘口，建议放弃本场大小分！**\n\n"
         elif total_diverged:
             md += f"⚠️ **【防诱盘警告】总分背离(理论 {theory_total:.1f} vs 盘口 {mkt_total:.1f})，已向盘口收缩，轻注**\n\n"
 
-        md += f"🥅 大小方向：**{ou_pick} {max(over_prob, 1-over_prob):.1%}** | 大 {over_prob:.1%} / 小 {1-over_prob:.1%}\n\n"
+        if ou_pick:
+            md += f"🥅 大小方向：**{ou_pick} {max(over_prob, 1-over_prob):.1%}** | 大 {over_prob:.1%} / 小 {1-over_prob:.1%}\n\n"
+            if not total_high_risk:
+                ov_ev_tag = ev_kelly_tag(over_prob, mkt_over_price, "大分", risk_flag)
+                un_ev_tag = ev_kelly_tag(1 - over_prob, mkt_under_price, "小分", risk_flag)
+                if ov_ev_tag:
+                    md += f"🔥🔥 **{ov_ev_tag}** 🔥🔥\n\n"
+                if un_ev_tag:
+                    md += f"🔥🔥 **{un_ev_tag}** 🔥🔥\n\n"
+        else:
+            md += "🥅 大小方向：无盘口，跳过\n\n"
 
-        if not total_high_risk and mkt_total is not None:
-            ov_ev_tag = ev_kelly_tag(over_prob, mkt_over_price, "大分", match_fallback)
-            un_ev_tag = ev_kelly_tag(1 - over_prob, mkt_under_price, "小分", match_fallback)
-            if ov_ev_tag:
-                md += f"🔥🔥 **{ov_ev_tag}** 🔥🔥\n\n"
-            if un_ev_tag:
-                md += f"🔥🔥 **{un_ev_tag}** 🔥🔥\n\n"
-
-        if match_fallback and not total_high_risk:
-            md += "💡 降级场次：大小分只作参考，不建议重注。\n\n"
+        if risk_flag and not total_high_risk:
+            md += "💡 伤病/降级场次：盘口权重已提高至75%，仍建议轻注。\n\n"
 
         results_to_save.append({
             "home": h_abbr,
             "away": a_abbr,
             "pred_h": round(h_expected, 2),
             "pred_a": round(a_expected, 2),
+            "pred_h_fused": round(h_fused, 2),
+            "pred_a_fused": round(a_fused, 2),
             "spread_fused": round(spread_fused, 2),
             "spread_line_h": round(float(mkt_spread_h), 2) if mkt_spread_h is not None else np.nan,
-            "spread_pick": spread_pick,
-            "total_line": round(float(total_line), 2) if total_line is not None else np.nan,
+            "spread_price_h": mkt_spread_h_price if mkt_spread_h_price is not None else np.nan,
+            "spread_price_a": mkt_spread_a_price if mkt_spread_a_price is not None else np.nan,
+            "spread_pick": spread_pick if mkt_spread_h is not None else "",
+            "total_line": round(total_line, 2) if pd.notna(total_line) else np.nan,
             "total_fused": round(total_fused, 2),
+            "over_price": mkt_over_price if mkt_over_price is not None else np.nan,
+            "under_price": mkt_under_price if mkt_under_price is not None else np.nan,
             "ou_pick": ou_pick,
+            "h2h_h_odds": oh if oh is not None else np.nan,
+            "h2h_a_odds": oa if oa is not None else np.nan,
             "is_fallback": bool(match_fallback),
+            "inj_adjusted": bool(inj_adjusted),
         })
 
     if results_to_save:
@@ -681,6 +769,7 @@ def main():
     md += "-------------------\n\n"
     md += get_performance_report()
     push_to_wechat(md)
+
 
 if __name__ == "__main__":
     main()

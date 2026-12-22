@@ -1,0 +1,4 @@
+﻿home,away,pred_h,pred_a,pred_h_fused,pred_a_fused,spread_fused,spread_line_h,spread_price_h,spread_price_a,spread_pick,total_line,total_fused,over_price,under_price,ou_pick,h2h_h_odds,h2h_a_odds,is_fallback,inj_adjusted
+WAS,TOR,113.54,105.71,111.82,108.74,3.08,-1.5,1.96,1.86,H,221.0,220.56,1.92,1.9,小,1.9,1.9449999999999998,True,True
+OKC,DET,117.87,96.46,109.98,107.48,2.5,-2.5,1.895,1.9249999999999998,H,218.5,217.46,1.9049999999999998,1.915,小,1.75,2.135,False,True
+GSW,DAL,111.13,105.55,114.95,110.93,4.02,-3.5,1.915,1.9049999999999998,H,227.5,225.88,1.92,1.9,小,1.67,2.26,True,True
